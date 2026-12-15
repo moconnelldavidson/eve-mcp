@@ -1,14 +1,16 @@
 """eve-mcp: a small MCP server for EVE Online.
 
 Claude starts this script and talks to it over stdin/stdout. Each tool is
-a plain function with the @mcp.tool decorator on it. The function name is
+a plain function with the @tool decorator on it. The function name is
 the tool's name, the type hints are its inputs, and the docstring is what
 Claude reads to decide when to use it. So the tool docstrings are part of
 the interface. Edit them with the same care as the code.
 
 Never print() here. Stdout carries the conversation with Claude and a
-stray line garbles it. To report a problem, raise an exception and Claude
-sees the message.
+stray line garbles it. To report a problem the model should read, raise
+eve_common.Problem. The tool decorator below passes its message on. Any
+other exception counts as a crash: the model is only told that the tool
+failed, and the details stay in the server's log.
 
     python server.py           run as an MCP server (Claude does this)
     python server.py --check   quick test in the terminal
@@ -17,6 +19,7 @@ Use the project's own Python for both: .venv/bin/python on Linux/macOS,
 .venv\\Scripts\\python on Windows.
 """
 
+import functools
 import re
 import sqlite3
 import sys
@@ -26,10 +29,13 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+# Not exported by the package. The message of this one reaches the model, and
+# tests/test_tool_errors.py fails if an mcp upgrade moves or changes it.
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from eve_common import (PATCH_NOTES, esi_get, esi_get_all, esi_post, find_id,
-                        killmail, load_tokens, names, setting,
+from eve_common import (PATCH_NOTES, Problem, esi_get, esi_get_all, esi_post,
+                        find_id, killmail, load_tokens, names, setting,
                         zkill_system_kills)
 from fitdata import GameData
 from fitting import REQUIRED_SKILLS, check_fit, eft_fit
@@ -54,6 +60,30 @@ mcp = MCPServer(
 # Every tool only reads. Saying so lets a client skip its "allow this?" prompt.
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 
+
+def tool(fn):
+    """Register fn as a read-only tool, and pass its failures to the model.
+
+    The SDK hides the message of any exception that isn't a ToolError. So a
+    Problem becomes a ToolError with the same text, and a failed request to
+    ESI becomes a short sentence with the status and the path, and nothing
+    else (no query, headers or response body)."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Problem as e:
+            raise ToolError(str(e)) from e
+        except httpx.HTTPStatusError as e:
+            url = e.request.url
+            raise ToolError(f"EVE's data service answered {e.response.status_code} "
+                            f"for {url.host}{url.path}.") from e
+        except httpx.HTTPError as e:
+            raise ToolError("Couldn't reach EVE's data services "
+                            f"({type(e).__name__}). Try again shortly.") from e
+    return mcp.tool(annotations=READ_ONLY)(run)
+
+
 HUBS = {  # name: (region ID, station ID)
     "jita": (10000002, 60003760),     # Jita IV - Moon 4 - Caldari Navy Assembly Plant
     "amarr": (10000043, 60008494),
@@ -69,7 +99,7 @@ def character(name=None):
     """Pick a signed-in character by name, or the default one."""
     tokens = load_tokens()
     if not tokens:
-        raise RuntimeError("No characters signed in yet. Run auth.py first.")
+        raise Problem("No characters signed in yet. Run auth.py first.")
     wanted = name or setting("EVE_DEFAULT_CHARACTER")
     if wanted:
         for char_id, t in tokens.items():
@@ -77,7 +107,7 @@ def character(name=None):
                 return char_id, t["name"]
         if name:  # only complain if the caller asked for someone specific
             signed_in = ", ".join(t["name"] for t in tokens.values())
-            raise ValueError(f"'{name}' isn't signed in. Signed in: {signed_in}")
+            raise Problem(f"'{name}' isn't signed in. Signed in: {signed_in}")
     char_id, t = next(iter(tokens.items()))
     return char_id, t["name"]
 
@@ -328,13 +358,13 @@ def kill_summary(kills, now):
 
 # ---------- your characters ----------
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def list_characters() -> list[str]:
     """Names of the EVE characters signed in to this server."""
     return [t["name"] for t in load_tokens().values()]
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def get_skills(character_name: str | None = None,
                name_contains: str | None = None) -> dict:
     """A character's trained skills with levels and skill points, plus total
@@ -358,7 +388,7 @@ def get_skills(character_name: str | None = None,
     }
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def get_skill_queue(character_name: str | None = None) -> dict:
     """A character's skill queue in order, with finish times (UTC), and when
     the whole queue runs out. now_utc is the current time, for working out
@@ -382,7 +412,7 @@ def get_skill_queue(character_name: str | None = None) -> dict:
     }
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def get_wallet(character_name: str | None = None,
                recent_entries: int = 10) -> dict:
     """A character's ISK balance and their most recent wallet journal
@@ -403,7 +433,7 @@ def get_wallet(character_name: str | None = None,
     }
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def get_location(character_name: str | None = None) -> dict:
     """Where a character is right now: system, security, docked station
     (if any), current ship, and whether they're online. is_wormhole marks
@@ -437,7 +467,7 @@ def get_location(character_name: str | None = None) -> dict:
     return result
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def get_assets(character_name: str | None = None,
                name_contains: str | None = None,
                max_rows: int = 100) -> dict:
@@ -492,7 +522,7 @@ def get_assets(character_name: str | None = None,
             "locations": locations}
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def can_i_fly(ship_or_fit: str, character_name: str | None = None) -> dict:
     """Whether a character has the skills for a ship, a module, or a whole
     fit pasted in EFT format (hull, modules, charges and drones all count).
@@ -515,11 +545,11 @@ def can_i_fly(ship_or_fit: str, character_name: str | None = None) -> dict:
     char_id, who = character(character_name)
     asked = fit_items(ship_or_fit)
     if not asked:
-        raise ValueError("Give a ship or module name, or paste a fit.")
+        raise Problem("Give a ship or module name, or paste a fit.")
     resolved = esi_post("/universe/ids/", asked[:500]).get("inventory_types", [])
     if not resolved:
-        raise ValueError("None of those are item names EVE recognises. "
-                         "It needs exact names (capitals don't matter).")
+        raise Problem("None of those are item names EVE recognises. "
+                      "It needs exact names (capitals don't matter).")
     recognised = {r["name"].lower() for r in resolved}
 
     needed, wanted_by = {}, defaultdict(list)
@@ -588,7 +618,7 @@ def can_i_fly(ship_or_fit: str, character_name: str | None = None) -> dict:
 
 # ---------- public game data ----------
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def market_price(item_name: str, hub: str = "Jita") -> dict:
     """Best sell and buy prices for an item at a trade hub station
     (Jita, Amarr, Dodixie, Rens or Hek), with the region's 30-day average
@@ -596,8 +626,8 @@ def market_price(item_name: str, hub: str = "Jita") -> dict:
     cheapest. Needs the exact item name."""
     hub = hub.lower()
     if hub != "all" and hub not in HUBS:
-        raise ValueError("Hub must be one of: "
-                         f"{', '.join(h.title() for h in HUBS)}, or all")
+        raise Problem("Hub must be one of: "
+                      f"{', '.join(h.title() for h in HUBS)}, or all")
     type_id, proper = find_id(item_name, "inventory_types")
     if hub != "all":
         return {"item": proper, **hub_prices(type_id, hub)[0]}
@@ -610,7 +640,7 @@ def market_price(item_name: str, hub: str = "Jita") -> dict:
     }
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def item_info(item_name: str) -> dict:
     """What an item, ship or module is: its group, size and in-game
     description. Needs the exact name."""
@@ -628,7 +658,7 @@ def item_info(item_name: str) -> dict:
     }
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def system_info(system_name: str) -> dict:
     """A solar system's security, constellation, region, number of
     stations, and activity in the last hour (jumps, kills). CCP publishes
@@ -696,19 +726,19 @@ def system_info(system_name: str) -> dict:
     return result
 
 
-@mcp.tool(annotations=READ_ONLY)
+@tool
 def route(origin: str, destination: str, preference: str = "shortest") -> dict:
     """The gate route between two systems, with each system's security.
     preference: "shortest", "secure" (avoid low/nullsec) or "insecure".
     Systems where ships died in the last hour say how many, which is the
     nearest thing to a gate camp warning. Doesn't know about wormholes."""
     if preference not in ("shortest", "secure", "insecure"):
-        raise ValueError('preference must be "shortest", "secure" or "insecure"')
+        raise Problem('preference must be "shortest", "secure" or "insecure"')
     origin_id, origin_name = find_id(origin, "systems")
     dest_id, dest_name = find_id(destination, "systems")
     for system_id, name in ((origin_id, origin_name), (dest_id, dest_name)):
         if is_wormhole(system_id):
-            raise ValueError(
+            raise Problem(
                 f"{name} is a wormhole system and gates don't go there. "
                 "The way in or out is a wormhole, which no route can plan. "
                 "system_info has what is known about the system.")
@@ -718,8 +748,8 @@ def route(origin: str, destination: str, preference: str = "shortest") -> dict:
     except httpx.HTTPStatusError as e:
         if e.response.status_code != 404:
             raise
-        raise ValueError(f"There is no {preference} gate route from "
-                         f"{origin_name} to {dest_name}.") from None
+        raise Problem(f"There is no {preference} gate route from "
+                      f"{origin_name} to {dest_name}.") from None
     system_names = names(path)
     kills = {k["system_id"]: k["ship_kills"]
              for k in esi_get("/universe/system_kills/")}

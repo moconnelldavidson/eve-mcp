@@ -69,11 +69,19 @@ def setting(key, default=None):
     return ENV.get(key) or os.environ.get(key) or default
 
 
+class Problem(ValueError, RuntimeError):
+    """A failure whose message is meant to be read: by the person, or by the
+    model that called a tool. server.py hands these on word for word. Any
+    other exception is treated as a crash and the model only learns that the
+    tool failed. It is both a ValueError and a RuntimeError so that code
+    already catching either still catches it."""
+
+
 def require(key):
     value = setting(key)
     if not value:
-        raise RuntimeError(f"{key} is missing. Copy .env.example to .env "
-                           f"and fill it in ({ENV_PATH}).")
+        raise Problem(f"{key} is missing. Copy .env.example to .env "
+                      f"and fill it in ({ENV_PATH}).")
     return value
 
 
@@ -190,19 +198,19 @@ def _get(path, char_id=None, params=None):
             if attempt < 2:
                 time.sleep(wait)
                 continue
-            raise RuntimeError(
+            raise Problem(
                 "EVE's API says this is too many requests. "
                 f"Try again in about {wait} seconds.")
         if r.status_code in (502, 503, 504):
             if attempt < 2:
                 time.sleep(3 * (attempt + 1))
                 continue
-            raise RuntimeError(
+            raise Problem(
                 f"EVE's API isn't answering ({r.status_code}). The servers "
                 "restart daily at 11:00 UTC and are down for a short while. "
                 "At any other time it is an outage on CCP's side.")
         if r.status_code == 403 and char_id:
-            raise RuntimeError(
+            raise Problem(
                 f"EVE refused {path} (403). The sign-in probably lacks the "
                 "permission for it: tick it on your app, then run auth.py again.")
         r.raise_for_status()
@@ -242,7 +250,7 @@ def zkill_system_kills(system_id):
     kills = r.json()
     # zKillboard can answer 200 with an error object in place of the list.
     if not isinstance(kills, list):
-        raise ValueError("zKillboard sent something other than a list of kills.")
+        raise Problem("zKillboard sent something other than a list of kills.")
     return kills
 
 
@@ -289,7 +297,7 @@ def find_id(name, category):
     """Exact name to (ID, proper name), e.g. find_id("Jita", "systems")."""
     found = esi_post("/universe/ids/", [name]).get(category, [])
     if not found:
-        raise ValueError(f"No {category.replace('_', ' ')} called '{name}'. "
-                         "EVE needs the exact name (capitals don't matter). "
-                         f"If it is new to the game, see {PATCH_NOTES}")
+        raise Problem(f"No {category.replace('_', ' ')} called '{name}'. "
+                      "EVE needs the exact name (capitals don't matter). "
+                      f"If it is new to the game, see {PATCH_NOTES}")
     return found[0]["id"], found[0]["name"]

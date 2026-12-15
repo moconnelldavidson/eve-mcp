@@ -380,14 +380,16 @@ to look. No new tools for it.
 ## Adding a tool
 
 Copy one of the short tools in `server.py`, change the ESI path, and start
-a new Claude session. The ESI endpoints are listed at
+a new Claude session. Raise `eve_common.Problem` for a failure the model
+should read: any other exception reaches it only as "Error executing tool". The ESI endpoints are listed at
 https://developers.eveonline.com/api-explorer. If the new endpoint needs a
 new permission, add it to `SCOPES` in `eve_common.py`, tick it on the app,
 and run `auth.py` again.
 
 There are small offline tests of the security-status rounding, the fit
 parser, the fitting check, the training-time sums and the wormhole kill
-summary. The fitting tests run on game data recorded in
+summary, and of the error messages a client sees when a tool fails. The
+fitting tests run on game data recorded in
 `tests/fixtures/dogma.json`. `tests/record_fixtures.py` records it again
 if a test needs another item:
 
@@ -395,6 +397,7 @@ if a test needs another item:
 .venv/bin/python tests/test_sec.py
 .venv/bin/python tests/test_fit.py
 .venv/bin/python tests/test_kills.py
+.venv/bin/python tests/test_tool_errors.py
 ```
 
 ## If something goes wrong

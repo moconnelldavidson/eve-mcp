@@ -514,8 +514,240 @@ def test_a_module_in_the_wrong_section_is_unknown():
     assert r["verdict"].startswith("unknown:")
 
 
-def test_strategic_cruisers_are_unknown_for_now():
-    assert run("[Tengu, x]\n" + EMPTY)["verdict"].startswith("unknown: Strategic")
+# A Strategic Cruiser has no slots of its own: its subsystems bring them, and
+# some of the CPU and powergrid. EFT lists the subsystems after the rigs.
+# These figures are worked out from the recorded data (the subsystems' slot
+# attributes and the two skill bonuses), not copied from the fitting window.
+
+CORE = "Tengu Core - Electronic Efficiency Gate"
+DEFENSIVE = "Tengu Defensive - Amplification Node"
+OFFENSIVE = "Tengu Offensive - Accelerated Ejection Bay"
+PROPULSION = "Tengu Propulsion - Fuel Catalyst"
+STRATEGIC = ["Caldari Strategic Cruiser", "Caldari Core Systems",
+             "Caldari Defensive Systems", "Caldari Offensive Systems",
+             "Caldari Propulsion Systems"]
+
+
+OTHER_RACES = [f"{race} {part}" for race in ("Amarr", "Gallente", "Minmatar")
+               for part in ("Strategic Cruiser", "Core Systems", "Defensive Systems",
+                            "Offensive Systems", "Propulsion Systems")]
+
+
+def tengu(subsystems=(CORE, DEFENSIVE, OFFENSIVE, PROPULSION), launchers=3):
+    return ("[Tengu, Missile Tengu]\nDamage Control II\n\n"
+            "Medium Shield Extender II\nMedium Shield Extender II\n"
+            "10MN Afterburner II\n\n" + "Heavy Missile Launcher II\n" * launchers
+            + "\nMedium Core Defense Field Extender I\n\n"
+            + "\n".join(subsystems))
+
+
+def run_strategic(eft, **levels):
+    skills = {IDS[name.lower()]: 5 for name in MAXED + STRATEGIC + OTHER_RACES}
+    for name, level in levels.items():
+        skills[IDS[name.replace("_", " ").lower()]] = level
+    return check_fit(eft_fit(eft), IDS, skills, Recorded())
+
+
+def test_a_tengu_gets_its_slots_and_fitting_from_its_subsystems():
+    # Hull 310 tf and 420 MW. Offensive adds 160 tf and 190 MW, the Core
+    # subsystem 25% CPU, CPU Management V another 25%, Power Grid Management V
+    # 25%: (310 + 160) x 1.25 x 1.25 = 734.38 and (420 + 190) x 1.25 = 762.5.
+    # Slots add up across the four: high 7 (offensive), mid 3 + 3 + 2, low 1 + 1.
+    r = run_strategic(tengu())
+    assert r["verdict"] == "fits"
+    assert r["slots"] == "High 3 / 7, Mid 3 / 8, Low 1 / 2, Rig 1 / 3"
+    assert r["hardpoints"] == "Turrets 0 / 0, Launchers 3 / 6"
+    assert r["cpu"].endswith("/ 734.38 tf")
+    assert r["powergrid"].endswith("/ 762.5 MW")
+    assert r["calibration"].endswith("/ 400")
+    assert r["subsystems"] == "Subsystems 4 / 4"
+    assert "unreadable" not in r["not_modelled"]
+
+
+def test_the_subsystem_section_is_not_mistaken_for_drones():
+    r = run_strategic(tengu())
+    assert r["drone_bay"] == "Drone bay 0 / 0 m3"
+    assert "not_found" not in r
+
+
+def test_too_many_launchers_for_the_subsystem_hardpoints():
+    r = run_strategic(tengu(launchers=7))
+    assert r["verdict"] == "does not fit: Launcher hardpoints: 7 / 6"
+
+
+def test_a_missing_subsystem_is_unknown_never_fits():
+    r = run_strategic(tengu((CORE, DEFENSIVE, OFFENSIVE)))
+    assert r["verdict"].startswith("unknown: no Propulsion subsystem")
+    assert r["slots"].startswith("High 3 / 7, Mid 3 / 6")
+
+
+def test_no_offensive_subsystem_means_no_high_slots():
+    r = run_strategic(tengu((CORE, DEFENSIVE, PROPULSION)))
+    assert r["verdict"] == ("does not fit: Launcher hardpoints: 3 / 0; "
+                            "High slots: 3 / 0")
+
+
+def test_two_subsystems_of_one_kind_do_not_fit():
+    second = "Tengu Defensive - Covert Reconfiguration"
+    r = run_strategic(tengu((CORE, DEFENSIVE, second, OFFENSIVE, PROPULSION)))
+    assert r["verdict"].startswith(
+        "does not fit: 2 Defensive subsystems fitted, only 1 allowed")
+
+
+def test_a_subsystem_from_another_hull_is_refused():
+    r = run_strategic(tengu(("Loki Core - Immobility Drivers", DEFENSIVE,
+                             OFFENSIVE, PROPULSION)))
+    assert "Loki Core - Immobility Drivers can't be fitted to a Tengu" in r["verdict"]
+    assert r["verdict"].startswith("does not fit")
+
+
+COROLLA = """[Tengu, Toyota Corolla]
+Caldari Navy Ballistic Control System
+Caldari Navy Ballistic Control System
+Damage Control II
+
+10MN Afterburner II
+Large Shield Extender II
+Large Shield Extender II
+Multispectrum Shield Hardener II
+Multispectrum Shield Hardener II
+Missile Guidance Computer II
+
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Covert Ops Cloaking Device II
+Sisters Core Probe Launcher
+
+Medium Core Defense Field Extender II
+Medium Core Defense Field Extender II
+Medium EM Shield Reinforcer II
+
+Tengu Core - Augmented Graviton Reactor
+Tengu Defensive - Covert Reconfiguration
+Tengu Offensive - Accelerated Ejection Bay
+Tengu Propulsion - Chassis Optimization
+
+
+
+Sisters Core Scanner Probe x8
+Mjolnir Rage Heavy Assault Missile x3001
+Inferno Javelin Heavy Assault Missile x3000
+Relic Analyzer II x1
+Data Analyzer II x1
+Mobile Depot x1
+"""
+
+
+def test_matches_the_game_for_a_real_tengu():
+    # Copied from the in-game fitting window: 102.6 tf of CPU and 134.0 MW
+    # of powergrid left, for a character with Advanced Weapon Upgrades III,
+    # Covert Ops, Cloaking, Caldari Core and Propulsion Systems IV.
+    r = run_strategic(COROLLA, advanced_weapon_upgrades=3, covert_ops=4,
+                      cloaking=4, caldari_core_systems=4,
+                      caldari_propulsion_systems=4)
+    assert r["verdict"] == "fits"
+    assert r["cpu"] == "CPU 484.85 / 587.5 tf"
+    assert r["powergrid"] == "Powergrid 780.99 / 915 MW"
+    assert r["slots"] == "High 8 / 8, Mid 6 / 6, Low 3 / 3, Rig 3 / 3"
+    assert r["hardpoints"] == "Turrets 0 / 0, Launchers 6 / 6"
+    assert "unreadable" not in r["not_modelled"]
+
+
+def bare(hull, *subsystems):
+    return f"[{hull}, x]\n" + EMPTY + "\n\n" + "\n".join(subsystems)
+
+
+def test_the_other_strategic_cruisers_read_cleanly():
+    # Pinned from the recorded data, with every skill at V. Nobody has checked
+    # these against the fitting window (the Tengu above is the only one that
+    # has been), so they guard against change rather than prove the figures.
+    # Checked once over all 81 subsystem combinations of each hull too: every
+    # effect read, none left unreadable.
+    cases = {
+        "Loki": (("Loki Core - Augmented Nuclear Reactor",
+                  "Loki Defensive - Augmented Durability",
+                  "Loki Offensive - Launcher Efficiency Configuration",
+                  "Loki Propulsion - Intercalated Nanofibers"),
+                 "High 0 / 7, Mid 0 / 3, Low 0 / 7, Rig 0 / 3",
+                 "Turrets 0 / 2, Launchers 0 / 5", "562.5", "1,050", "40"),
+        "Legion": (("Legion Core - Augmented Antimatter Reactor",
+                    "Legion Defensive - Augmented Plating",
+                    "Legion Offensive - Assault Optimization",
+                    "Legion Propulsion - Intercalated Nanofibers"),
+                   "High 0 / 7, Mid 0 / 2, Low 0 / 8, Rig 0 / 3",
+                   "Turrets 0 / 0, Launchers 0 / 5", "462.5", "1,275", "200"),
+        "Proteus": (("Proteus Core - Augmented Fusion Reactor",
+                     "Proteus Defensive - Augmented Plating",
+                     "Proteus Offensive - Drone Synthesis Projector",
+                     "Proteus Propulsion - Hyperspatial Optimization"),
+                    "High 0 / 6, Mid 0 / 3, Low 0 / 7, Rig 0 / 3",
+                    "Turrets 0 / 5, Launchers 0 / 0", "362.5", "1,215", "300"),
+    }
+    for hull, (subs, slots, hardpoints, cpu, power, bay) in cases.items():
+        r = run_strategic(bare(hull, *subs))
+        assert r["verdict"] == "fits", hull
+        assert r["slots"] == slots, hull
+        assert r["hardpoints"] == hardpoints, hull
+        assert r["cpu"] == f"CPU 0 / {cpu} tf", hull
+        assert r["powergrid"] == f"Powergrid 0 / {power} MW", hull
+        assert r["drone_bay"] == f"Drone bay 0 / {bay} m3", hull
+        assert "unreadable" not in r["not_modelled"], hull
+
+
+GR_COROLLA = """[Tengu, GR Corolla]
+Caldari Navy Ballistic Control System
+Caldari Navy Ballistic Control System
+Caldari Navy Ballistic Control System
+Damage Control II
+
+Federation Navy 10MN Afterburner
+Large Shield Booster II
+Copasetic Compact Shield Boost Amplifier
+Medium Capacitor Booster II
+Compact Multispectrum Shield Hardener
+Compact Multispectrum Shield Hardener
+
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+Heavy Assault Missile Launcher II
+
+Medium Ancillary Current Router I
+Medium Warhead Rigor Catalyst II
+Medium EM Shield Reinforcer II
+
+Tengu Core - Augmented Graviton Reactor
+Tengu Defensive - Amplification Node
+Tengu Offensive - Accelerated Ejection Bay
+Tengu Propulsion - Chassis Optimization
+
+
+
+Mjolnir Rage Heavy Assault Missile x3000
+Caldari Navy Mjolnir Heavy Assault Missile x3000
+"""
+
+
+def test_matches_the_game_for_a_second_real_tengu():
+    # Copied from the in-game fitting window: 37.9 tf of CPU and 141.5 MW of
+    # powergrid left, for the same character as the Tengu above. This one has
+    # a Defensive - Amplification Node, a shield booster and a current router.
+    r = run_strategic(GR_COROLLA, advanced_weapon_upgrades=3, covert_ops=4,
+                      cloaking=4, caldari_core_systems=4,
+                      caldari_propulsion_systems=4)
+    assert r["verdict"] == "fits"
+    assert r["cpu"] == "CPU 549.62 / 587.5 tf"
+    assert r["powergrid"] == "Powergrid 864.99 / 1,006.5 MW"
+    assert r["calibration"] == "Calibration 325 / 400"
+    assert r["slots"] == "High 6 / 7, Mid 6 / 6, Low 4 / 4, Rig 3 / 3"
+    assert r["hardpoints"] == "Turrets 0 / 0, Launchers 6 / 6"
+    assert "unreadable" not in r["not_modelled"]
 
 
 # ---------- the evaluator on its own ----------

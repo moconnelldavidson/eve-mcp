@@ -24,10 +24,19 @@ CPU_NEED, POWER_NEED, RIG_COST = 50, 30, 1153
 BANDWIDTH_USED, MAX_GROUP_FITTED, RIG_SIZE = 1272, 1544, 1547
 CAN_FIT_GROUP = (1298, 1299, 1300, 1301, 1872, 1879, 1880, 1881, 2065, 2396,
                  *range(2476, 2486))
-CAN_FIT_TYPE = (1302, 1303, 1304, 1305, 1944, 2103, 2463, 2486, 2487, 2488, 5948)
+CAN_FIT_TYPE = (1302, 1303, 1304, 1305, 1380, 1944, 2103, 2463, 2486, 2487, 2488, 5948)
 SKILL_LEVEL = 280  # set on each skill to the character's level
 # Which slot a module takes, and which hardpoint, are effects it carries.
-SLOT_EFFECTS = {"high": 12, "mid": 13, "low": 11, "rig": 2663}
+SLOT_EFFECTS = {"high": 12, "mid": 13, "low": 11, "rig": 2663, "subsystem": 3772}
+# A Strategic Cruiser's hull has no slots or hardpoints of its own. Each
+# subsystem carries the ones it adds as plain attributes. The effects that
+# are meant to apply them (slotModifier, hardPointModifierEffect) have no
+# modifiers in CCP's data, so they are summed here instead.
+SLOT_MODIFIERS = {"high": 1374, "mid": 1375, "low": 1376}
+TURRET_MODIFIER, LAUNCHER_MODIFIER = 1368, 1369
+SUBSYSTEM_SLOT = 1366  # which kind of subsystem it is (one of each is allowed)
+SUBSYSTEM_GROUPS = {958: "Core", 954: "Defensive", 956: "Offensive",
+                    957: "Propulsion"}
 TURRET_FITTED, LAUNCHER_FITTED = 42, 40
 # The attributes holding the skills an item needs, in pairs with their levels.
 REQUIRED_SKILLS = ((182, 277), (183, 278), (184, 279),
@@ -108,7 +117,7 @@ class Dogma:
             "type": type_id, "kind": kind, "attrs": attrs,
             "group": t["group_id"], "effects": t["effects"],
             "requires": {int(attrs[s]) for s, _ in REQUIRED_SKILLS if s in attrs}}
-        if kind in ("module", "rig"):
+        if kind in ("module", "rig", "subsystem"):
             self.fitted.append(key)
         elif kind == "skill":
             self.skills.append(key)
@@ -218,10 +227,7 @@ def check_fit(fit, ids, levels, data):
     stale = data.freshness()  # may empty the cache, so do it first
     dogma = Dogma(data)
     dogma.add("ship", hull_id, "ship")
-    if SUBSYSTEMS in dogma.items["ship"]["attrs"]:
-        return {"verdict": "unknown: Strategic Cruisers get their slots and "
-                           "fitting from subsystems, which aren't checked yet",
-                "not_modelled": NOT_MODELLED}
+    strategic = SUBSYSTEMS in dogma.items["ship"]["attrs"]
 
     data.preload(levels)
     dogma.items["char"] = {"kind": "char", "attrs": {}, "group": 0,
@@ -232,6 +238,8 @@ def check_fit(fit, ids, levels, data):
     unknown, missing, not_found = [], [], []
     rows = []   # (slot, name, count, offline, keys)
     order = ("low", "mid", "high", "rig")  # the order EFT lists them in
+    if strategic:
+        order += ("subsystem",)
     for slot, block in zip(order, sections):
         for name, count, offline in block:
             type_id = ids.get(name.lower())
@@ -247,7 +255,7 @@ def check_fit(fit, ids, levels, data):
             keys = []
             for i in range(count):
                 key = f"{slot}{len(rows)}.{i}"
-                dogma.add(key, type_id, "rig" if slot == "rig" else "module")
+                dogma.add(key, type_id, slot if slot in ("rig", "subsystem") else "module")
                 keys.append(key)
             rows.append((slot, name, count, offline, keys))
     # Offline modules fill a slot but their effects don't apply.
@@ -264,6 +272,16 @@ def check_fit(fit, ids, levels, data):
     calibration = sum(get(k, RIG_COST) for s, _, _, _, keys in rows
                       if s == "rig" for k in keys)
     slots_used = {s: sum(n for slot, _, n, _, _ in rows if slot == s) for s in SLOTS}
+    subsystems = [k for slot, _, _, _, keys in rows if slot == "subsystem" for k in keys]
+
+    def added(attribute):
+        return sum(dogma.items[k]["attrs"].get(attribute, 0) for k in subsystems)
+
+    slot_total = {s: get("ship", SLOTS[s]) + (added(SLOT_MODIFIERS[s])
+                                              if s in SLOT_MODIFIERS else 0)
+                  for s in SLOTS}
+    turret_total = get("ship", TURRETS) + added(TURRET_MODIFIER)
+    launcher_total = get("ship", LAUNCHERS) + added(LAUNCHER_MODIFIER)
     turrets = sum(1 for *_, keys in rows for k in keys
                   if TURRET_FITTED in dogma.items[k]["effects"])
     launchers = sum(1 for *_, keys in rows for k in keys
@@ -293,6 +311,19 @@ def check_fit(fit, ids, levels, data):
                 and dogma.value(keys[0], RIG_SIZE) != ship_size):
             broken.append(f"{name} is the wrong rig size for a {hull_name}")
 
+    if strategic:
+        kinds = defaultdict(list)
+        for k in subsystems:
+            kinds[int(dogma.items[k]["attrs"].get(SUBSYSTEM_SLOT, 0))].append(k)
+        for kind, keys in kinds.items():
+            if len(keys) > 1:
+                names = SUBSYSTEM_GROUPS.get(dogma.items[keys[0]]["group"], "same-kind")
+                broken.append(f"{len(keys)} {names} subsystems fitted, only 1 allowed")
+        for group, name in SUBSYSTEM_GROUPS.items():
+            if not any(dogma.items[k]["group"] == group for k in subsystems):
+                unknown.append(f"no {name} subsystem is fitted, so the slots and "
+                               "fitting figures are incomplete")
+
     # Drones. Only the first block after the rigs is the drone bay, and the
     # bay is limited by volume. Bandwidth only limits how many are launched.
     bay = bandwidth = 0
@@ -317,11 +348,11 @@ def check_fit(fit, ids, levels, data):
             over.append(f"{label} is {num(used - limit)} {unit} over")
         elif used > limit * 0.95:
             close.append(label)
-    counts = [("Turret hardpoints", turrets, get("ship", TURRETS)),
-              ("Launcher hardpoints", launchers, get("ship", LAUNCHERS)),
+    counts = [("Turret hardpoints", turrets, turret_total),
+              ("Launcher hardpoints", launchers, launcher_total),
               ("Calibration", calibration, get("ship", CALIBRATION)),
               ("Drone bay", bay, bay_limit)]
-    counts += [(f"{s.title()} slots", slots_used[s], get("ship", SLOTS[s])) for s in SLOTS]
+    counts += [(f"{s.title()} slots", slots_used[s], slot_total[s]) for s in SLOTS]
     hard = list(dict.fromkeys(broken)) + [f"{label}: {num(used)} / {num(limit)}"
                      for label, used, limit in counts if round(used - limit, 6) > 0]
 
@@ -350,10 +381,10 @@ def check_fit(fit, ids, levels, data):
         "cpu": f"CPU {low}{num(cpu_used)} / {num(cpu_out)} tf",
         "powergrid": f"Powergrid {low}{num(power_used)} / {num(power_out)} MW",
         "calibration": f"Calibration {low}{num(calibration)} / {num(get('ship', CALIBRATION))}",
-        "slots": ", ".join(f"{s.title()} {slots_used[s]} / {num(get('ship', SLOTS[s]))}"
+        "slots": ", ".join(f"{s.title()} {slots_used[s]} / {num(slot_total[s])}"
                            for s in SLOTS),
-        "hardpoints": (f"Turrets {turrets} / {num(get('ship', TURRETS))}, "
-                       f"Launchers {launchers} / {num(get('ship', LAUNCHERS))}"),
+        "hardpoints": (f"Turrets {turrets} / {num(turret_total)}, "
+                       f"Launchers {launchers} / {num(launcher_total)}"),
         "drone_bay": f"Drone bay {num(bay)} / {num(bay_limit)} m3",
         "drone_bandwidth": (
             f"Drone bandwidth {num(bandwidth)} / {num(bandwidth_limit)} Mbit/s"
@@ -363,6 +394,8 @@ def check_fit(fit, ids, levels, data):
             f" Could not be read, so figures may be off: {'; '.join(dogma.unreadable)}."
             if dogma.unreadable else "") + (f" {stale}" if stale else ""),
     }
+    if strategic:
+        result["subsystems"] = f"Subsystems {len(subsystems)} / {len(SUBSYSTEM_GROUPS)}"
     if not_found:
         result["not_found"] = not_found
     return result

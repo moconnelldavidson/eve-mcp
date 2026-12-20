@@ -32,6 +32,8 @@ Python 3.14 (macOS). It needs Python 3.10 or later. `requirements.lock`
 lists the exact versions of every package from the Debian test, if you
 want to reproduce it.
 
+Also works with Antigravity (Gemini) and ChatGPT (via Codex desktop). 
+
 ## Why MCP
 
 You could give a model the [ESI](https://developers.eveonline.com/docs/services/esi/overview/) documentation and let it make API calls
